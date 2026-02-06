@@ -1,0 +1,209 @@
+const $ = (id) => document.getElementById(id);
+
+const GH_API = "https://api.github.com";
+
+function getToken(){
+  return sessionStorage.getItem("gh_token") || "";
+}
+function setToken(t){
+  if (t) sessionStorage.setItem("gh_token", t);
+}
+function clearToken(){
+  sessionStorage.removeItem("gh_token");
+}
+
+function getSettings(){
+  return {
+    repo: $("repo").value.trim(),
+    state: $("state").value,
+    label: $("label").value.trim()
+  };
+}
+
+function parseRepo(repo){
+  const [owner, name] = repo.split("/");
+  if (!owner || !name) throw new Error("Repo 格式要是 owner/repo");
+  return { owner, name };
+}
+
+function escapeHtml(s){
+  return (s||"")
+    .replaceAll("&","&amp;")
+    .replaceAll("<","&lt;")
+    .replaceAll(">","&gt;")
+    .replaceAll('"',"&quot;")
+    .replaceAll("'","&#039;");
+}
+
+function formatDate(iso){
+  const d = new Date(iso);
+  return d.toLocaleString("zh-TW", { year:"numeric", month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit" });
+}
+
+async function ghFetch(url, options={}){
+  const headers = options.headers || {};
+  headers["Accept"] = "application/vnd.github+json";
+
+  const token = getToken();
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+
+  options.headers = headers;
+
+  const res = await fetch(url, options);
+  if (!res.ok){
+    let msg = `${res.status} ${res.statusText}`;
+    try{
+      const j = await res.json();
+      if (j && j.message) msg += `：${j.message}`;
+    }catch{}
+    throw new Error(msg);
+  }
+  return res.json();
+}
+
+function renderList(items){
+  const root = $("list");
+  if (!items.length){
+    root.innerHTML = `<div class="empty">沒有符合的交接事項</div>`;
+    return;
+  }
+
+  root.innerHTML = items.map(it => {
+    const labels = (it.labels || []).map(l => l.name);
+    const p = labels.find(x => /^P[0-3]$/.test(x)) || "";
+    const badge = p ? `<span class="badge">${p}</span>` : "";
+    const bodyPreview = it.body ? escapeHtml(it.body).slice(0, 180) : "";
+    const more = (it.body && it.body.length > 180) ? "…" : "";
+    return `
+      <div class="card">
+        <div class="title">
+          <a href="${it.html_url}" target="_blank" rel="noreferrer">${escapeHtml(it.title)}</a>
+          ${badge}
+        </div>
+        <div>${bodyPreview}${more}</div>
+        <div class="meta">
+          #${it.number} · ${it.state} · ${escapeHtml(it.user?.login || "")} · ${formatDate(it.created_at)}
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+async function loadIssues(){
+  const { repo, state, label } = getSettings();
+  if (!repo) {
+    $("list").innerHTML = `<div class="empty">請先填 Repo（owner/repo）</div>`;
+    return;
+  }
+
+  const { owner, name } = parseRepo(repo);
+
+  // GitHub API：列出 issues（包含 PR 會混進來，所以要過濾 pull_request）
+  const params = new URLSearchParams({
+    state,
+    per_page: "50",
+    sort: "created",
+    direction: "desc"
+  });
+  if (label) params.set("labels", label);
+
+  $("list").innerHTML = `<div class="empty">載入中…</div>`;
+  const data = await ghFetch(`${GH_API}/repos/${owner}/${name}/issues?${params.toString()}`);
+  const issuesOnly = data.filter(x => !x.pull_request);
+  renderList(issuesOnly);
+}
+
+function openModal(){
+  $("modal").classList.remove("hidden");
+  $("title").value = "";
+  $("body").value = "";
+  $("assignee").value = "";
+  $("priority").value = "";
+  $("title").focus();
+}
+function closeModal(){
+  $("modal").classList.add("hidden");
+}
+
+function openTokenModal(){
+  $("tokenModal").classList.remove("hidden");
+  $("tokenInput").value = getToken();
+  $("tokenInput").focus();
+}
+function closeTokenModal(){
+  $("tokenModal").classList.add("hidden");
+}
+
+async function createIssue(){
+  const { repo, label } = getSettings();
+  if (!repo) throw new Error("請先填 Repo（owner/repo）");
+  const { owner, name } = parseRepo(repo);
+
+  const title = $("title").value.trim();
+  const body = $("body").value.trim();
+  const assignee = $("assignee").value.trim();
+  const priority = $("priority").value;
+
+  if (!title) throw new Error("請輸入簡單標題");
+
+  const labels = [];
+  if (label) labels.push(label);
+  if (priority) labels.push(priority);
+
+  const payload = {
+    title,
+    body,
+    labels
+  };
+  if (assignee) payload.assignees = [assignee];
+
+  await ghFetch(`${GH_API}/repos/${owner}/${name}/issues`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+
+  closeModal();
+  await loadIssues();
+}
+
+function bind(){
+  $("btnAdd").addEventListener("click", openModal);
+  $("btnClose").addEventListener("click", closeModal);
+  $("modal").addEventListener("click", (e)=>{ if (e.target === $("modal")) closeModal(); });
+
+  $("btnToken").addEventListener("click", openTokenModal);
+  $("btnTokenClose").addEventListener("click", closeTokenModal);
+  $("tokenModal").addEventListener("click", (e)=>{ if (e.target === $("tokenModal")) closeTokenModal(); });
+
+  $("btnSaveToken").addEventListener("click", ()=>{
+    const t = $("tokenInput").value.trim();
+    if (!t) { alert("Token 不可空白"); return; }
+    setToken(t);
+    closeTokenModal();
+    alert("已儲存 Token（只存在此瀏覽器的本次工作階段）");
+  });
+
+  $("btnClearToken").addEventListener("click", ()=>{
+    clearToken();
+    $("tokenInput").value = "";
+    alert("已清除 Token");
+  });
+
+  $("btnCreate").addEventListener("click", async ()=>{
+    try{
+      await createIssue();
+    }catch(err){
+      alert(err.message || String(err));
+    }
+  });
+
+  $("btnRefresh").addEventListener("click", ()=>loadIssues().catch(e=>alert(e.message||String(e))));
+  $("repo").addEventListener("change", ()=>loadIssues().catch(()=>{}));
+  $("state").addEventListener("change", ()=>loadIssues().catch(()=>{}));
+  $("label").addEventListener("change", ()=>loadIssues().catch(()=>{}));
+
+  // 預設提示：如果 repo 之前存過，可自行加 localStorage；這版先不做強制保存
+}
+
+bind();
